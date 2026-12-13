@@ -303,3 +303,44 @@ test('Both palms open facing camera for 1.0s triggers reset without pinch', () =
   )
   assert.equal(f.resetTriggered, true)
 })
+
+test('Slow direct manipulation accumulates equally across display rates in every mode', () => {
+  for (const hz of [30, 60, 120]) {
+    for (const action of ['rotate', 'section', 'inspect_grab', 'explode', 'scale']) {
+      const engine = new GestureEngine({ directManipulation: true, secondaryMenus: false })
+      const mode = action === 'section' ? 'SECTION' : action === 'inspect_grab' ? 'INSPECT' :
+        action === 'explode' ? 'EXPLODE' : 'VIEW'
+      const update = (time: number, displacement: number) => {
+        const pinch = (id: number, x: number, y: number) =>
+          makeHand({ id, x, y, pose: 'pinch', pinching: true })
+        const hands = action === 'scale' || action === 'explode'
+          ? [pinch(1, 0.3, 0.5), pinch(2, 0.7 + displacement, 0.5)]
+          : [pinch(1, 0.5, 0.5 + displacement)]
+        return engine.update(snap(time, ...hands), mode, 0, true)
+      }
+      update(0, 0)
+      update(100, 0)
+      let distance = 0
+      let scale = 1
+      for (let i = 1; i <= hz; i++) {
+        const frame = update(100 + 1000 * i / hz, 0.04 * i / hz)
+        distance += frame.rotateDelta?.y ?? frame.sectionDragDeltaY ?? frame.inspectGrabDelta?.y ??
+          (frame.explodeDelta ?? 0) / 2.8
+        scale *= frame.twoHand?.scaleFactor ?? 1
+      }
+      const travel = action === 'scale' ? (scale - 1) * 0.4 : distance
+      assert.ok(travel > 0.037 && travel <= 0.04, `${action} at ${hz}Hz moved ${travel}`)
+    }
+  }
+})
+
+test('Direct rotation ignores stationary jitter and reanchors after a discontinuity', () => {
+  const engine = new GestureEngine({ directManipulation: true })
+  const update = (time: number, x: number) =>
+    engine.update(snap(time, makeHand({ x, pinching: true, pose: 'pinch' })), 'VIEW', 0, false)
+  update(0, 0.5)
+  for (let i = 0; i < 20; i++) assert.equal(update(100 + i * 10, 0.5 + (-1) ** i * 0.001).rotateDelta, null)
+  assert.equal(update(310, 0.9).rotateDelta, null)
+  assert.equal(update(420, 0.9).rotateDelta, null)
+  assert.equal(engine.update(snap(440), 'VIEW', 0, false).clutchReleased, false)
+})

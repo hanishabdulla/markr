@@ -1,10 +1,13 @@
-import { FilesetResolver, HandLandmarker, type NormalizedLandmark } from '@mediapipe/tasks-vision'
+import type { NormalizedLandmark } from '@mediapipe/tasks-vision'
+import { startHandInference } from './handInference'
 import { OneEuroFilter, OneEuroVec2 } from './oneEuro'
 import { classifyHandSample, PINCH_ENGAGE_RATIO, PINCH_RELEASE_RATIO } from './pose'
 import type { EdgeProximity, PoseKind, RawHandSample, TrackedHand, TrackingSnapshot } from './types'
 
 interface HandSlot {
   id: number
+  palmX: number
+  palmY: number
   posFilter: OneEuroVec2
   pinchFilter: OneEuroFilter
   x: number
@@ -36,11 +39,21 @@ interface HandSlot {
 const ZERO_EDGES: EdgeProximity = { left: 0, right: 0, top: 0, bottom: 0 }
 const POSE_STABLE_FRAMES = 3
 const PINCH_ENGAGE_FRAMES = 2
-const PINCH_RELEASE_GRACE_MS = 120
+const PINCH_RELEASE_GRACE_MS = 65
 const FADE_IN_MS = 150
 const FADE_OUT_MS = 300
 const MAX_MATCH_DIST = 0.35
-const MIN_DETECT_INTERVAL_MS = 32
+const MISSED_DETECTION_MS = 85
+const STALE_MS = 180
+const FRAME_INTERVAL_MS = 1000 / 30
+
+// Always advance to the sample time before retargeting. The last display tick
+// may be a whole camera frame behind, especially on 30 Hz or busy displays.
+function interpolate(slot: HandSlot, nowMs: number): void {
+  const t = Math.max(0, Math.min(1, (nowMs - slot.prevDetectMs) / slot.detectIntervalMs))
+  slot.x = slot.prevX + (slot.targetX - slot.prevX) * t
+  slot.y = slot.prevY + (slot.targetY - slot.prevY) * t
+}
 
 function isTouchAppleDevice(): boolean {
   if (typeof navigator === 'undefined') return false
@@ -52,19 +65,19 @@ function isTouchAppleDevice(): boolean {
 
 export class HandTracker {
   private video: HTMLVideoElement
-  private landmarker: HandLandmarker | null = null
+  private session: AbortController | null = null
+  private detect: Awaited<ReturnType<typeof startHandInference>> | null = null
+  private detecting = false
   private stream: MediaStream | null = null
   private running = false
   private disposed = false
-  private startGen = 0
   private lastVideoTime = -1
-  private lastDetectMs = 0
+  private nextDetectMs = 0
   private vfcId: number | null = null
   private rafId: number | null = null
   private nextSlotId = 1
   private slots: HandSlot[] = []
   private lastUpdateMs = 0
-  private initializedDelegate: 'GPU' | 'CPU' | null = null
   private delegateUsed: 'GPU' | 'CPU' | 'off' = 'off'
   private onFrameProcessedCb:
     | ((
@@ -90,7 +103,7 @@ export class HandTracker {
     edges: this.reusableEdges,
   }
 
-  constructor(video: HTMLVideoElement) {
+  constructor(video: HTMLVideoElement, private readonly onError?: (message: string) => void) {
     this.video = video
   }
 
@@ -121,105 +134,66 @@ export class HandTracker {
   }
 
   async start(): Promise<void> {
-    if (this.running || this.disposed) return
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (this.session || this.disposed) return
+    if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Webcam access requires localhost or HTTPS.')
     }
 
-    const gen = ++this.startGen
-    const stale = () => this.disposed || gen !== this.startGen
+    const session = new AbortController()
+    this.session = session
+    const { signal } = session
     const compact = isTouchAppleDevice()
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: compact ? 480 : 640 },
-        height: { ideal: compact ? 360 : 480 },
-        facingMode: 'user',
-        frameRate: { ideal: 30, max: compact ? 30 : 60 },
-      },
-      audio: false,
-    })
-
-    if (stale()) {
-      this.stopStreamTracks(stream)
-      return
-    }
-
-    this.stream = stream
     try {
-      this.video.srcObject = stream
-      await this.video.play()
-      if (stale()) {
-        this.stop()
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: compact ? 480 : 640 },
+          height: { ideal: compact ? 360 : 480 },
+          facingMode: 'user',
+          frameRate: { ideal: 30, max: 30 },
+        },
+        audio: false,
+      })
+      if (signal.aborted) {
+        this.stopStreamTracks(stream)
         return
       }
-
-      if (!this.landmarker) {
-        const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm')
-        if (stale()) {
-          this.stop()
-          return
-        }
-        let lm: HandLandmarker
-        let chosenDelegate: 'GPU' | 'CPU' = 'GPU'
-        try {
-          lm = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: '/mediapipe/hand_landmarker.task',
-              delegate: 'GPU',
-            },
-            runningMode: 'VIDEO',
-            numHands: 2,
-            minHandDetectionConfidence: 0.6,
-            minHandPresenceConfidence: 0.6,
-            minTrackingConfidence: 0.5,
-          })
-        } catch {
-          if (stale()) {
-            this.stop()
-            return
-          }
-          chosenDelegate = 'CPU'
-          lm = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: '/mediapipe/hand_landmarker.task',
-              delegate: 'CPU',
-            },
-            runningMode: 'VIDEO',
-            numHands: 2,
-            minHandDetectionConfidence: 0.6,
-            minHandPresenceConfidence: 0.6,
-            minTrackingConfidence: 0.5,
-          })
-        }
-        if (stale()) {
-          lm.close()
-          this.stop()
-          return
-        }
-        this.landmarker = lm
-        this.initializedDelegate = chosenDelegate
-      }
-
-      this.delegateUsed = this.initializedDelegate ?? 'GPU'
+      this.stream = stream
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        this.fail('Camera disconnected. Reconnect it and enable hands again.')
+      }, { signal })
+      this.video.srcObject = stream
+      await this.video.play()
+      if (signal.aborted) return
+      const detect = await startHandInference(signal)
+      if (signal.aborted) return
+      this.detect = detect
+      this.delegateUsed = 'CPU'
       this.running = true
       this.lastVideoTime = -1
-      this.lastDetectMs = 0
+      this.nextDetectMs = 0
       this.scheduleNextFrame()
     } catch (err) {
+      if (signal.aborted) return
       this.stop()
       throw err
     }
   }
 
+  private fail(message: string): void {
+    this.stop()
+    this.onError?.(message)
+  }
+
   stop(): void {
-    this.startGen++
+    this.session?.abort()
+    this.session = null
+    this.detect = null
+    this.detecting = false
+    this.lastUpdateMs = 0
     this.running = false
     this.delegateUsed = 'off'
-    if (this.vfcId !== null && 'cancelVideoFrameCallback' in this.video) {
-      ;(
-        this.video as HTMLVideoElement & { cancelVideoFrameCallback(id: number): void }
-      ).cancelVideoFrameCallback(this.vfcId)
+    if (this.vfcId !== null) {
+      this.video.cancelVideoFrameCallback(this.vfcId)
       this.vfcId = null
     }
     if (this.rafId !== null) {
@@ -235,50 +209,48 @@ export class HandTracker {
   dispose(): void {
     this.disposed = true
     this.stop()
-    if (this.landmarker) {
-      try {
-        this.landmarker.close()
-      } catch {
-        /* ignore close errors */
-      }
-      this.landmarker = null
-    }
   }
 
   private scheduleNextFrame(): void {
     if (!this.running) return
-    const vid = this.video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: (now: number) => void) => number
-    }
-    if (typeof vid.requestVideoFrameCallback === 'function') {
-      this.vfcId = vid.requestVideoFrameCallback((now) => {
+    if (typeof this.video.requestVideoFrameCallback === 'function') {
+      this.vfcId = this.video.requestVideoFrameCallback((now, metadata) => {
         this.vfcId = null
-        this.processVideoFrame(now)
+        void this.processVideoFrame(now, metadata.mediaTime)
         this.scheduleNextFrame()
       })
     } else {
       this.rafId = requestAnimationFrame((now) => {
         this.rafId = null
-        this.processVideoFrame(now)
+        // Advance a fixed deadline so rounding and display jitter don't halve the rate.
+        if (now >= this.nextDetectMs) {
+          this.nextDetectMs = Math.max(now + FRAME_INTERVAL_MS / 2, this.nextDetectMs + FRAME_INTERVAL_MS)
+          void this.processVideoFrame(now, this.video.currentTime)
+        }
         this.scheduleNextFrame()
       })
     }
   }
 
-  private processVideoFrame(nowMs: number): void {
-    if (!this.running || !this.landmarker || this.video.readyState < 2) return
-    if (this.video.currentTime === this.lastVideoTime) return
-    if (this.lastDetectMs > 0 && nowMs - this.lastDetectMs < MIN_DETECT_INTERVAL_MS) return
-    this.lastVideoTime = this.video.currentTime
-    this.lastDetectMs = nowMs
-
+  private async processVideoFrame(nowMs: number, videoTime: number): Promise<void> {
+    const signal = this.session?.signal
+    if (!signal || !this.detect || this.detecting || this.video.readyState < 2) return
+    if (videoTime === this.lastVideoTime) return
+    this.lastVideoTime = videoTime
+    this.detecting = true
     const detectStart = performance.now()
     let result
     try {
-      result = this.landmarker.detectForVideo(this.video, nowMs)
+      result = await this.detect(this.video, nowMs)
     } catch {
+      if (!signal.aborted) this.fail('Hand tracking interrupted. Enable hands to retry.')
       return
+    } finally {
+      if (!signal.aborted) this.detecting = false
     }
+    if (signal.aborted) return
+    const detectEnd = performance.now()
+    if (detectEnd - detectStart > STALE_MS) return
     const samples = this.reusableSamples
     samples.length = 0
     const lmList = result.landmarks ?? []
@@ -288,8 +260,7 @@ export class HandTracker {
       samples.push(classifyHandSample(i, lmList[i], worldList[i] ?? lmList[i], false))
     }
 
-    this.reconcileSlots(samples, lmList, worldList, nowMs)
-    const detectEnd = performance.now()
+    this.reconcileSlots(samples, lmList, worldList, detectEnd)
     this.onFrameProcessedCb?.(detectEnd, detectEnd - detectStart, samples.length, this.delegateUsed)
   }
 
@@ -311,9 +282,11 @@ export class HandTracker {
 
     for (let s = 0; s < this.slots.length; s++) {
       const slot = this.slots[s]
+      if (!slot.present || nowMs - slot.lastSeenMs > STALE_MS) continue
       for (let i = 0; i < initialSamples.length; i++) {
         const sample = initialSamples[i]
-        const dist = Math.hypot(slot.targetX - sample.x, slot.targetY - sample.y)
+        // Match on the palm, independent of smoothing lag and fingertip pose changes.
+        const dist = Math.hypot(slot.palmX - sample.palmX, slot.palmY - sample.palmY)
         if (dist <= MAX_MATCH_DIST) pairs.push({ slot, sIdx: i, dist })
       }
     }
@@ -336,8 +309,8 @@ export class HandTracker {
     for (let i = 0; i < initialSamples.length; i++) {
       if (this.matchedSampleIdx.has(i)) continue
       const s = initialSamples[i]
-      const posFilter = new OneEuroVec2(1.0, 0.035, 1.0)
-      const pinchFilter = new OneEuroFilter(1.8, 0.02, 1.0)
+      const posFilter = new OneEuroVec2(1.6, 4, 1.5)
+      const pinchFilter = new OneEuroFilter(4, 0.15, 1)
       const fPos = posFilter.filter(s.x, s.y, nowSec)
       const fPinch = pinchFilter.filter(s.pinchRatio, nowSec)
       const id = this.nextSlotId++
@@ -345,6 +318,8 @@ export class HandTracker {
 
       const newSlot: HandSlot = {
         id,
+        palmX: s.palmX,
+        palmY: s.palmY,
         posFilter,
         pinchFilter,
         x: fPos.x,
@@ -362,7 +337,7 @@ export class HandTracker {
         candidatePose: s.rawPose,
         candidateFrames: 1,
         pinching: false,
-        pinchOnFrames: s.pinchRatio < PINCH_ENGAGE_RATIO ? 1 : 0,
+        pinchOnFrames: s.rawPose === 'pinch' ? 1 : 0,
         pinchOffSinceMs: null,
         palmFacing: s.palmFacing,
         present: true,
@@ -392,11 +367,16 @@ export class HandTracker {
     for (let i = 0; i < this.slots.length; i++) {
       const slot = this.slots[i]
       if (!this.matchedSlotIds.has(slot.id)) {
-        slot.present = false
+        // Hold a stationary grip across a brief miss. Never extrapolate a
+        // missing hand, or keep it active alongside a replacement detection.
+        slot.present = slot.present && slot.pinching && nowMs - slot.lastSeenMs <= MISSED_DETECTION_MS &&
+          this.matchedSampleIdx.size === initialSamples.length
+        slot.prevX = slot.targetX = slot.x
+        slot.prevY = slot.targetY = slot.y
         slot.palmFacing = false
         slot.edges = ZERO_EDGES
-        slot.vx *= 0.5
-        slot.vy *= 0.5
+        slot.vx = 0
+        slot.vy = 0
       }
     }
   }
@@ -408,6 +388,9 @@ export class HandTracker {
     nowSec: number,
     dtSec: number
   ): void {
+    interpolate(slot, nowMs)
+    slot.palmX = sample.palmX
+    slot.palmY = sample.palmY
     const prevTargetX = slot.targetX
     const prevTargetY = slot.targetY
     const filtered = slot.posFilter.filter(sample.x, sample.y, nowSec)
@@ -416,8 +399,7 @@ export class HandTracker {
     slot.targetX = filtered.x
     slot.targetY = filtered.y
     const deltaDetect = nowMs - slot.prevDetectMs
-    slot.detectIntervalMs =
-      deltaDetect > 0 ? Math.max(16, Math.min(67, deltaDetect)) : 33
+    slot.detectIntervalMs += 0.25 * (Math.max(16, Math.min(67, deltaDetect)) - slot.detectIntervalMs)
     slot.prevDetectMs = nowMs
 
     slot.vx = (slot.targetX - prevTargetX) / dtSec
@@ -429,7 +411,7 @@ export class HandTracker {
     slot.palmFacing = sample.palmFacing
 
     if (!slot.pinching) {
-      if (sample.rawPose === 'pinch' || slot.pinchRatio < PINCH_ENGAGE_RATIO) {
+      if (sample.rawPose !== 'fist' && (sample.rawPose === 'pinch' || slot.pinchRatio < PINCH_ENGAGE_RATIO)) {
         slot.pinchOnFrames += 1
         if (slot.pinchOnFrames >= PINCH_ENGAGE_FRAMES) {
           slot.pinching = true
@@ -440,7 +422,12 @@ export class HandTracker {
         slot.pinchOnFrames = 0
       }
     } else {
-      if (slot.pinchRatio > PINCH_RELEASE_RATIO && sample.rawPose !== 'pinch') {
+      if (sample.rawPose === 'fist' || (sample.pinchRatio > PINCH_RELEASE_RATIO && sample.rawPose !== 'pinch')) {
+        // Opening the fingers changes the anchor. Freeze during the release
+        // grace period so letting go doesn't nudge the object.
+        slot.targetX = slot.prevX
+        slot.targetY = slot.prevY
+        slot.vx = slot.vy = 0
         if (slot.pinchOffSinceMs === null) {
           slot.pinchOffSinceMs = nowMs
         } else if (nowMs - slot.pinchOffSinceMs >= PINCH_RELEASE_GRACE_MS) {
@@ -482,15 +469,10 @@ export class HandTracker {
 
     for (let i = 0; i < this.slots.length; i++) {
       const slot = this.slots[i]
+      if (nowMs - slot.lastSeenMs > STALE_MS) slot.present = false
       if (slot.present) {
-        slot.alpha = Math.min(1, (nowMs - slot.firstSeenMs) / FADE_IN_MS)
-        // Interpolate smoothly at display rate between ~30 Hz tracking samples
-        const t = Math.max(
-          0,
-          Math.min(1, (nowMs - slot.prevDetectMs) / Math.max(16, slot.detectIntervalMs))
-        )
-        slot.x = slot.prevX + (slot.targetX - slot.prevX) * t
-        slot.y = slot.prevY + (slot.targetY - slot.prevY) * t
+        slot.alpha = Math.max(0, Math.min(1, (nowMs - slot.firstSeenMs) / FADE_IN_MS))
+        interpolate(slot, nowMs)
 
         alive.push(slot)
         presentSlots.push(slot)

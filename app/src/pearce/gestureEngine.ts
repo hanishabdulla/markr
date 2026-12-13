@@ -26,6 +26,12 @@ export const RADIAL_MENU_ITEMS: readonly RadialMenuItem[] = [
   'RESET',
 ]
 
+// Follow the signal outside a small dead zone instead of throwing away
+// every sub-threshold display tick. Slow gestures then work at 60/120 Hz.
+function follow(value: number, previous: number, margin: number): number {
+  return Math.max(value - margin, Math.min(value + margin, previous))
+}
+
 function unwrapAngleDelta(prev: number, curr: number): number {
   let d = curr - prev
   while (d > Math.PI) d -= Math.PI * 2
@@ -59,16 +65,29 @@ export class GestureEngine {
     this.reset()
   }
 
-  private movement(dx: number, dy: number): Vec2 {
+  private movement(anchor: Vec2, hand: TrackedHand, settling: boolean): Vec2 | null {
+    const dx = hand.x - anchor.x
+    const dy = hand.y - anchor.y
     const length = Math.hypot(dx, dy)
-    const scale = this.directManipulation && length > 0.08 ? 0.08 / length : 1
+    // Keep small intentional moves across ticks. Discard excess travel on a
+    // large jump so the object never continues moving after the hand stops.
+    if (this.directManipulation && !settling && length <= 0.08) {
+      if (length <= DEADZONE) return null
+      const scale = (length - DEADZONE) / length
+      anchor.x += dx * scale
+      anchor.y += dy * scale
+      return { x: dx * scale, y: dy * scale }
+    }
+    anchor.x = hand.x
+    anchor.y = hand.y
+    if (settling || length <= DEADZONE) return null
+    const scale = this.directManipulation ? 0.08 / length : 1
     return { x: dx * scale, y: dy * scale }
   }
 
   private rotateHandId: number | null = null
   private rotateStartMs = 0
-  private rotateLastX = 0
-  private rotateLastY = 0
+  private readonly rotateAnchor: Vec2 = { x: 0, y: 0 }
 
   private twoHandAId: number | null = null
   private twoHandBId: number | null = null
@@ -86,8 +105,7 @@ export class GestureEngine {
 
   private inspectGrabHandId: number | null = null
   private inspectGrabStartMs = 0
-  private inspectGrabLastX = 0
-  private inspectGrabLastY = 0
+  private readonly inspectGrabAnchor: Vec2 = { x: 0, y: 0 }
 
   private radialDwellHandId: number | null = null
   private radialDwellStartMs = 0
@@ -267,19 +285,26 @@ export class GestureEngine {
       } else {
         const settling = now - this.twoHandStartMs < SETTLE_MS
         frame.settling = settling
+        const margin = desiredTwoMode === 'explode' ? DEADZONE : this.twoHandPrevDist * 0.002
+        const nextDist = this.directManipulation && !settling
+          ? follow(dist, this.twoHandPrevDist, margin)
+          : dist
         if (!settling) {
           if (desiredTwoMode === 'explode') {
-            const delta = dist - this.twoHandPrevDist
-            if (Math.abs(delta) > DEADZONE) {
-              frame.explodeDelta = this.directManipulation ? Math.max(-0.12, Math.min(0.12, delta * 2.8)) : delta * 2.8
+            const delta = nextDist - this.twoHandPrevDist
+            if (Math.abs(delta) > (this.directManipulation ? 0 : DEADZONE)) {
+              const amount = delta * 2.8
+              frame.explodeDelta = this.directManipulation ? Math.max(-0.12, Math.min(0.12, amount)) : amount
             }
           } else {
-            const scaleFactor = dist / this.twoHandPrevDist
+            const scaleFactor = nextDist / this.twoHandPrevDist
             const dx = midX - this.twoHandPrevMidX
             const dy = midY - this.twoHandPrevMidY
             const rollDelta = unwrapAngleDelta(this.twoHandPrevAngle, angle)
             frame.twoHand = {
-              scaleFactor: Math.abs(scaleFactor - 1) > 0.002 ? (this.directManipulation ? Math.max(0.92, Math.min(1.08, scaleFactor)) : scaleFactor) : 1,
+              scaleFactor: this.directManipulation
+                ? Math.max(0.92, Math.min(1.08, scaleFactor))
+                : Math.abs(scaleFactor - 1) > 0.002 ? scaleFactor : 1,
               panDelta: {
                 x: !this.directManipulation && Math.abs(dx) > DEADZONE ? dx : 0,
                 y: !this.directManipulation && Math.abs(dy) > DEADZONE ? dy : 0,
@@ -289,7 +314,7 @@ export class GestureEngine {
             }
           }
         }
-        this.twoHandPrevDist = dist
+        this.twoHandPrevDist = nextDist
         this.twoHandPrevMidX = midX
         this.twoHandPrevMidY = midY
         this.twoHandPrevAngle = angle
@@ -338,11 +363,12 @@ export class GestureEngine {
         } else {
           const settling = now - this.sectionStartMs < SETTLE_MS
           frame.settling = settling
-          const dy = h.y - this.sectionLastY
-          if (!settling && Math.abs(dy) > DEADZONE) {
+          const nextY = this.directManipulation && !settling ? follow(h.y, this.sectionLastY, DEADZONE) : h.y
+          const dy = nextY - this.sectionLastY
+          if (!settling && Math.abs(dy) > (this.directManipulation ? 0 : DEADZONE)) {
             frame.sectionDragDeltaY = this.directManipulation ? Math.max(-0.06, Math.min(0.06, dy)) : dy
           }
-          this.sectionLastY = h.y
+          this.sectionLastY = nextY
         }
         return frame
       } else {
@@ -362,13 +388,7 @@ export class GestureEngine {
           frame.inspectGrabbing = true
           frame.action = 'inspect_grab'
           frame.pointer = { x: gh.x, y: gh.y }
-          if (!settling) {
-            const dx = gh.x - this.inspectGrabLastX
-            const dy = gh.y - this.inspectGrabLastY
-            if (Math.hypot(dx, dy) > DEADZONE) frame.inspectGrabDelta = this.movement(dx, dy)
-          }
-          this.inspectGrabLastX = gh.x
-          this.inspectGrabLastY = gh.y
+          frame.inspectGrabDelta = this.movement(this.inspectGrabAnchor, gh, settling)
           return frame
         }
         // Freeze immediately on tracking loss or release
@@ -381,8 +401,8 @@ export class GestureEngine {
         const gh = this.pinchingHands[0]
         this.inspectGrabHandId = gh.id
         this.inspectGrabStartMs = now
-        this.inspectGrabLastX = gh.x
-        this.inspectGrabLastY = gh.y
+        this.inspectGrabAnchor.x = gh.x
+        this.inspectGrabAnchor.y = gh.y
         frame.inspectGrabbing = true
         frame.action = 'inspect_grab'
         frame.pointer = { x: gh.x, y: gh.y }
@@ -409,28 +429,20 @@ export class GestureEngine {
       if (this.rotateHandId !== h.id) {
         this.rotateHandId = h.id
         this.rotateStartMs = now
-        this.rotateLastX = h.x
-        this.rotateLastY = h.y
+        this.rotateAnchor.x = h.x
+        this.rotateAnchor.y = h.y
         frame.clutchStarted = true
         frame.settling = true
       } else {
-        const settling = now - this.rotateStartMs < SETTLE_MS
-        frame.settling = settling
-        if (!settling) {
-          const dx = h.x - this.rotateLastX
-          const dy = h.y - this.rotateLastY
-          if (Math.hypot(dx, dy) > DEADZONE) {
-            if (this.directManipulation && Math.hypot(dx, dy) > 0.24) {
-              // A discontinuous detection/reacquisition re-anchors instead of jumping.
-              this.rotateStartMs = now; frame.settling = true
-            } else {
-              frame.rotateDelta = this.movement(dx, dy)
-              frame.rotateSpeed = this.directManipulation ? Math.min(0.6, Math.hypot(h.vx, h.vy)) : Math.hypot(h.vx, h.vy)
-            }
-          }
+        if (this.directManipulation && Math.hypot(h.x - this.rotateAnchor.x, h.y - this.rotateAnchor.y) > 0.24) {
+          this.rotateStartMs = now
         }
-        this.rotateLastX = h.x
-        this.rotateLastY = h.y
+        frame.settling = now - this.rotateStartMs < SETTLE_MS
+        frame.rotateDelta = this.movement(this.rotateAnchor, h, frame.settling)
+        if (frame.rotateDelta) {
+          const speed = Math.hypot(h.vx, h.vy)
+          frame.rotateSpeed = this.directManipulation ? Math.min(0.6, speed) : speed
+        }
       }
 
       frame.action = 'rotate'

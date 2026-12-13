@@ -56,7 +56,7 @@ export function classifyHandSample(
   const pinchThreshold = wasPinching ? PINCH_RELEASE_RATIO : PINCH_ENGAGE_RATIO
 
   let rawPose: PoseKind = 'open'
-  if (indexCurled && middleCurled && ringCurled && pinkyCurled) {
+  if (indexCurled && middleCurled && ringCurled && pinkyCurled && dist3(w[8], wrist) < dist3(w[5], wrist) * 0.95) {
     rawPose = 'fist'
   } else if (pinchRatio < pinchThreshold) {
     rawPose = 'pinch'

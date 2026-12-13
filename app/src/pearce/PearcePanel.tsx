@@ -978,7 +978,13 @@ export function PearcePanel({
       viewer = new PearceStageViewer(stage)
       viewer.setRenderMode(renderModeRef.current)
       hud = new PearceHudRenderer(hudCanvas, stage)
-      tracker = new HandTracker(video)
+      tracker = new HandTracker(video, message => {
+        perfMonitorRef.current?.setTrackingDelegate('off')
+        gesturesRef.current?.reset()
+        setCameraUnavailable(true)
+        setTrackingState('error')
+        setTrackingNote(message)
+      })
     } catch (err) {
       setLoadingText('')
       setStageError(
@@ -1502,7 +1508,7 @@ export function PearcePanel({
       loadCatalog: (id: string) => loadCatalogByIdRef.current(id, null, false),
       startTracking: async () => {
         await tracker.start()
-        if (trackerRef.current === tracker) {
+        if (trackerRef.current === tracker && tracker.isRunning) {
           perfMonitorRef.current?.setTrackingDelegate(tracker.delegate)
           setTrackingState('live')
         }
@@ -1575,7 +1581,7 @@ export function PearcePanel({
     setTrackingNote('')
     try {
       await tracker.start()
-      if (trackerRef.current !== tracker) return
+      if (trackerRef.current !== tracker || !tracker.isRunning) return
       perfMonitorRef.current?.setTrackingDelegate(tracker.delegate)
       setCameraUnavailable(false)
       setTrackingState('live')

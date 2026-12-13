@@ -71,6 +71,8 @@ export default defineConfig(({ mode }) => {
     cacheDir: process.env.MARKR_VITE_CACHE_DIR || `node_modules/.vite-${devPort}`,
     define: { __CHALK_BUILD_ID__: JSON.stringify(buildId) },
     plugins: [react(), tts, telemetry, offlineManifest],
+    // Keep the classic MediaPipe worker self-contained, including its dynamic import.
+    worker: { rollupOptions: { output: { inlineDynamicImports: true } } },
     // Prebundle lazy model dependencies before a lesson starts to prevent a mid-lesson reload.
     optimizeDeps: { include: ['@react-three/fiber', '@react-three/drei'] },
     server: {
